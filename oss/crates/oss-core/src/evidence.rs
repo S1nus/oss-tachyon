@@ -113,9 +113,9 @@ pub fn build_epoch_with_stats(
 type SealedLeaf = (Vec<bool>, Pcd<qr::QrBucket>, usize);
 
 #[derive(Clone)]
-struct Intake {
-    proof: Pcd<qr::QrIntake>,
-    members: Vec<Tachygram>,
+pub struct Intake {
+    pub proof: Pcd<qr::QrIntake>,
+    pub members: Vec<Tachygram>,
 }
 
 struct Builder<'a> {
@@ -787,6 +787,441 @@ pub mod testing {
             anchor(&inputs[0].anchor_before)?
         };
         Ok((inputs, predecessor))
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Incremental chunk/leaf accumulation (deployed OSS path).
+// ---------------------------------------------------------------------------
+
+impl Intake {
+    /// Splits the intake once at its current depth into its false and true
+    /// sides. Both sides share the split proof, so a tree walk pays one split
+    /// per node instead of one per path.
+    fn split(self, discriminant: QrDiscriminant) -> Result<(Self, Self)> {
+        let depth = self.proof.data().4.depth;
+        let (sides, ()) = PROOF_SYSTEM.fuse(
+            &mut rand::rng(),
+            qr::QrIntakeSplit,
+            witness::qr_intake_split((*self.proof.data(), ()), &self.members),
+            self.proof,
+            trivial(),
+        )?;
+        let shift = discriminant.at(depth);
+        let mut out = Vec::with_capacity(2);
+        for side in [false, true] {
+            let (selection, ()) = PROOF_SYSTEM.fuse(
+                &mut rand::rng(),
+                qr::QrSideSelect,
+                witness::qr_side_select((*sides.data(), ()), &self.members, side),
+                sides.clone(),
+                trivial(),
+            )?;
+            let proof = PROOF_SYSTEM
+                .fuse(
+                    &mut rand::rng(),
+                    qr::QrSideDescend,
+                    witness::qr_side_descend((*sides.data(), *selection.data()), side),
+                    sides.clone(),
+                    selection,
+                )?
+                .0;
+            let members = self
+                .members
+                .iter()
+                .copied()
+                .filter(|member| QrClassRoot::of((*member).into(), shift).0 == side)
+                .collect();
+            out.push(Self { proof, members });
+        }
+        let right = out.pop().expect("two sides");
+        let left = out.pop().expect("two sides");
+        Ok((left, right))
+    }
+
+    fn merge(mut self, right: Self) -> Result<Self> {
+        ensure!(
+            self.members.len() + right.members.len() <= max_polynomial_members(),
+            "routed epoch bucket exceeds Tachyon's polynomial capacity"
+        );
+        self.proof = PROOF_SYSTEM
+            .fuse(
+                &mut rand::rng(),
+                qr::QrIntakeMerge,
+                witness::qr_intake_merge(
+                    (*self.proof.data(), *right.proof.data()),
+                    &self.members,
+                    &right.members,
+                ),
+                self.proof,
+                right.proof,
+            )?
+            .0;
+        self.members.extend(right.members);
+        Ok(self)
+    }
+}
+
+pub struct ChunkBuilder {
+    epoch: u32,
+    discriminant: QrDiscriminant,
+    capacity: usize,
+    chunks: Vec<Intake>,
+}
+
+impl ChunkBuilder {
+    pub fn new(epoch: u32, discriminant: QrDiscriminant, capacity: usize) -> Self {
+        Self {
+            epoch,
+            discriminant,
+            capacity,
+            chunks: Vec::new(),
+        }
+    }
+
+    /// Continues a persisted epoch. Chunks must be contiguous, pre-routing and
+    /// within one polynomial each.
+    pub fn resume(
+        epoch: u32,
+        discriminant: QrDiscriminant,
+        capacity: usize,
+        chunks: Vec<Intake>,
+    ) -> Result<Self> {
+        for (index, chunk) in chunks.iter().enumerate() {
+            let data = chunk.proof.data();
+            ensure!(
+                data.0 == EpochIndex::new(epoch),
+                "chunk {index} belongs to another epoch"
+            );
+            ensure!(
+                data.3 == discriminant,
+                "chunk {index} has another discriminant"
+            );
+            ensure!(
+                data.4 == QrProfile::ROOT && chunk.members.len() <= capacity,
+                "chunk {index} is routed or over capacity"
+            );
+            if let Some(previous) = index.checked_sub(1).and_then(|i| chunks.get(i)) {
+                ensure!(
+                    data.1 == previous.proof.data().2,
+                    "chunk {index} does not continue the previous one"
+                );
+            }
+        }
+        Ok(Self {
+            epoch,
+            discriminant,
+            capacity,
+            chunks,
+        })
+    }
+
+    pub fn chunks(&self) -> &[Intake] {
+        &self.chunks
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// Seeds the block's stamps and folds them into the open chunk.
+    pub fn push_block(&mut self, block: &TachyonBlock) -> Result<()> {
+        ensure!(
+            block.epoch == self.epoch,
+            "block {} is not in epoch {}",
+            block.height,
+            self.epoch
+        );
+        let epoch = EpochIndex::new(self.epoch);
+        let mut cursor = block.entry()?;
+        for stamp in &block.stamps {
+            let members = stamp.members()?;
+            let (proof, ()) = PROOF_SYSTEM.seed(
+                &mut rand::rng(),
+                qr::QrStampIntakeSeed,
+                witness::qr_stamp_intake_seed(
+                    ((), ()),
+                    cursor,
+                    epoch,
+                    self.discriminant,
+                    &members,
+                ),
+            )?;
+            let intake = Intake { proof, members };
+            match self.chunks.last() {
+                Some(open) if open.members.len() + intake.members.len() <= self.capacity => {
+                    let open = self.chunks.pop().expect("just checked");
+                    self.chunks.push(open.merge(intake)?);
+                }
+                _ => self.chunks.push(intake),
+            }
+            cursor = cursor.next_stamp(epoch, &stamp.commitment()?)?;
+        }
+        ensure!(
+            cursor == anchor(&block.anchor_after)?,
+            "stamps do not reproduce block {}'s anchor",
+            block.height
+        );
+        Ok(())
+    }
+
+    /// Routes the accumulated chunks and seals the epoch's buckets.
+    pub fn seal(
+        self,
+        start: Anchor,
+        next: Anchor,
+        predecessor: Anchor,
+    ) -> Result<Vec<(QrProfile, Pcd<qr::QrBucket>, usize)>> {
+        let epoch = Epoch {
+            epoch: self.epoch,
+            stamps: Vec::new(),
+            members: Vec::new(),
+            start,
+            next,
+        };
+        let mut chunks = self.chunks;
+        if chunks.is_empty() {
+            let (proof, ()) = PROOF_SYSTEM.seed(
+                &mut rand::rng(),
+                qr::QrEmptyIntakeSeed,
+                witness::qr_empty_intake_seed(
+                    ((), ()),
+                    start,
+                    EpochIndex::new(self.epoch),
+                    self.discriminant,
+                ),
+            )?;
+            chunks.push(Intake {
+                proof,
+                members: Vec::new(),
+            });
+        }
+        let mut buckets = Vec::new();
+        epoch.seal_node(&[], chunks, predecessor, self.discriminant, &mut buckets)?;
+        Ok(buckets)
+    }
+}
+
+/// Accumulates an epoch's closed chunks as routed leaves at a predicted depth.
+///
+/// Option B: the depth is a guess, made when the first chunk closes. Callers
+/// compare the leaf set with `profiles(all members, r0)` at seal; a mismatch
+/// means the epoch outgrew (or undershot) the prediction, and the persisted
+/// chunks are re-routed instead. A wrong guess costs time, never correctness.
+pub struct LeafBuilder {
+    epoch: u32,
+    depth: u32,
+    discriminant: QrDiscriminant,
+    leaves: std::collections::BTreeMap<(u32, u32), Intake>,
+}
+
+impl LeafBuilder {
+    pub fn new(epoch: u32, depth: u32, discriminant: QrDiscriminant) -> Self {
+        Self {
+            epoch,
+            depth,
+            discriminant,
+            leaves: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn resume(
+        epoch: u32,
+        depth: u32,
+        discriminant: QrDiscriminant,
+        leaves: Vec<(QrProfile, Intake)>,
+    ) -> Result<Self> {
+        let mut builder = Self::new(epoch, depth, discriminant);
+        for (profile, intake) in leaves {
+            let data = intake.proof.data();
+            ensure!(
+                profile.depth == depth
+                    && data.0 == EpochIndex::new(epoch)
+                    && data.3 == discriminant
+                    && data.4 == profile
+                    && intake.members.len() <= max_polynomial_members(),
+                "stored leaf does not match epoch {epoch} at depth {depth}"
+            );
+            ensure!(
+                builder
+                    .leaves
+                    .insert((profile.depth, profile.bits), intake)
+                    .is_none(),
+                "duplicate leaf {profile:?}"
+            );
+        }
+        Ok(builder)
+    }
+
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    pub fn members(&self) -> usize {
+        self.leaves.values().map(|leaf| leaf.members.len()).sum()
+    }
+
+    pub fn profiles(&self) -> Vec<QrProfile> {
+        self.leaves
+            .keys()
+            .map(|&(depth, bits)| QrProfile { depth, bits })
+            .collect()
+    }
+
+    pub fn entries(&self) -> Vec<(QrProfile, &Intake)> {
+        self.leaves
+            .iter()
+            .map(|(&(depth, bits), intake)| (QrProfile { depth, bits }, intake))
+            .collect()
+    }
+
+    /// Routes one closed chunk into the leaf accumulators. Chunks must arrive
+    /// in anchor order; members of a chunk that land on an empty side simply
+    /// contribute nothing to that leaf.
+    pub fn merge_chunk(&mut self, chunk: &Intake) -> Result<()> {
+        self.route(QrProfile::ROOT, chunk.clone())
+    }
+
+    fn route(&mut self, profile: QrProfile, intake: Intake) -> Result<()> {
+        if profile.depth == self.depth {
+            match self.leaves.get(&(profile.depth, profile.bits)).cloned() {
+                Some(left) => {
+                    self.leaves.insert(
+                        (profile.depth, profile.bits),
+                        left.merge(intake)?,
+                    );
+                }
+                None => {
+                    self.leaves.insert((profile.depth, profile.bits), intake);
+                }
+            }
+            return Ok(());
+        }
+        let (left, right) = intake.split(self.discriminant)?;
+        for (side, child) in [(false, left), (true, right)] {
+            if !child.members.is_empty() {
+                self.route(profile.descend(side), child)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Seals every accumulated leaf. Only call after the caller has checked the
+    /// leaf set against `profiles`.
+    pub fn seal(
+        self,
+        start: Anchor,
+        next: Anchor,
+        predecessor: Anchor,
+    ) -> Result<Vec<(QrProfile, Pcd<qr::QrBucket>, usize)>> {
+        let mut buckets = Vec::with_capacity(self.leaves.len());
+        for ((depth, bits), intake) in self.leaves {
+            let profile = QrProfile { depth, bits };
+            let members = intake.members.len();
+            let (bucket, ()) = PROOF_SYSTEM.fuse(
+                &mut rand::rng(),
+                qr::QrBucketSeal,
+                witness::qr_bucket_seal((*intake.proof.data(), ()), predecessor),
+                intake.proof,
+                trivial(),
+            )?;
+            let data = bucket.data();
+            ensure!(
+                data.0 == EpochIndex::new(self.epoch)
+                    && data.1 == start
+                    && data.2 == next
+                    && data.3 == self.discriminant
+                    && data.4 == profile,
+                "sealed leaf does not match its epoch and profile"
+            );
+            buckets.push((profile, bucket, members));
+        }
+        Ok(buckets)
+    }
+}
+
+
+
+impl Epoch {
+    fn seal_node(
+        &self,
+        path: &[bool],
+        mut intakes: Vec<Intake>,
+        predecessor: Anchor,
+        r0: QrDiscriminant,
+        out: &mut Vec<(QrProfile, Pcd<qr::QrBucket>, usize)>,
+    ) -> Result<()> {
+        let members: usize = intakes.iter().map(|intake| intake.members.len()).sum();
+        // Leaves split only until they fit: bucket anonymity sets stay at the
+        // minimal depth. If leaf accumulators are ever carried across blocks,
+        // this is where a predicted depth and its fallback belong.
+        if members > max_polynomial_members() {
+            ensure!(
+                path.len() < QrProfile::MAX_DEPTH,
+                "epoch cannot be routed within Tachyon's polynomial capacity"
+            );
+            // QrIntakeSplit rejects empty intakes. Absorb empty spans into an
+            // adjacent nonempty intake before descending, preserving coverage
+            // without inventing a proof or dropping an anchor transition.
+            let mut joined: Vec<Intake> = Vec::new();
+            for right in intakes {
+                match joined.pop() {
+                    Some(left) if left.members.is_empty() || right.members.is_empty() => {
+                        joined.push(left.merge(right)?);
+                    }
+                    Some(left) => joined.extend([left, right]),
+                    None => joined.push(right),
+                }
+            }
+            let mut sides: [Vec<Intake>; 2] = [Vec::new(), Vec::new()];
+            for intake in joined {
+                let (left, right) = intake.split(r0)?;
+                sides[0].push(left);
+                sides[1].push(right);
+            }
+            for (index, side) in sides.into_iter().enumerate() {
+                let mut child = path.to_vec();
+                child.push(index == 1);
+                self.seal_node(&child, side, predecessor, r0, out)?;
+            }
+            return Ok(());
+        }
+        // Balanced, adjacent merges avoid rebuilding an ever-growing prefix for
+        // every stamp, while preserving the original anchor order.
+        while intakes.len() > 1 {
+            let mut merged = Vec::new();
+            let mut pairs = intakes.into_iter();
+            while let Some(left) = pairs.next() {
+                merged.push(match pairs.next() {
+                    Some(right) => left.merge(right)?,
+                    None => left,
+                });
+            }
+            intakes = merged;
+        }
+        let Intake { proof, members } = intakes.pop().context("missing epoch intake")?;
+        let (bucket, ()) = PROOF_SYSTEM.fuse(
+            &mut rand::rng(),
+            qr::QrBucketSeal,
+            witness::qr_bucket_seal((*proof.data(), ()), predecessor),
+            proof,
+            trivial(),
+        )?;
+        ensure!(
+            bucket.data().2 == self.next,
+            "epoch evidence does not meet the next entry anchor"
+        );
+        let profile = path.iter().fold(QrProfile::ROOT, |p, &b| p.descend(b));
+        ensure!(
+            bucket.data().0 == EpochIndex::new(self.epoch)
+                && bucket.data().1 == self.start
+                && bucket.data().3 == r0
+                && bucket.data().4 == profile,
+            "sealed bucket does not match its epoch and profile"
+        );
+        out.push((profile, bucket, members.len()));
+        Ok(())
     }
 }
 
