@@ -37,8 +37,12 @@ Zakura, tachyon, ragu, common and tachyscan are unchanged.
      The OSS answers `Unavailable` for older epochs. Remote-mode devtool then
      proves those epochs itself from the wallet's own blocks. That is slower,
      and it needs blocks the wallet stored before the node pruned them.
-2. **Build and install.**
+2. **Build and install.** `rusqlite` links the system SQLite, so the build
+   host needs its development library (Debian/Ubuntu: `libsqlite3-dev`), or
+   the link fails with `unable to find library -lsqlite3`. The run host needs
+   `libsqlite3-0`.
    ```
+   sudo apt-get install -y build-essential pkg-config libsqlite3-dev
    cd oss && cargo build --release --bin tachyon-oss
    install target/release/tachyon-oss /opt/tachyon-oss/
    ```
